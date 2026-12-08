@@ -49,6 +49,11 @@
           "type": "number",
           "default": 30,
           "description": "How often to automatically fetch fresh quota data from Antigravity (in seconds)"
+        },
+        "quoto.agyPath": {
+          "type": "string",
+          "default": "",
+          "description": "Optional custom path to the Antigravity CLI (agy) binary. Leave empty for automatic detection."
         }
       }
     }

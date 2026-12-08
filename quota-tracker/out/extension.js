@@ -7,7 +7,172 @@ const fs = require("fs");
 const path = require("path");
 const os = require("os");
 const https = require("https");
-// ─── Language Server Discovery ────────────────────────────────────────────────
+const child_process_1 = require("child_process");
+// ─── Antigravity CLI (`agy usage --json`) ─────────────────────────────────────
+let cachedAgyBinary = null;
+function getCandidateAgyBinaries() {
+    const candidates = [];
+    const config = vscode.workspace.getConfiguration('quoto');
+    const configuredPath = (config.get('agyPath', '') || '').trim();
+    if (configuredPath) {
+        candidates.push(configuredPath);
+    }
+    const home = os.homedir();
+    const isWin = process.platform === 'win32';
+    const binName = isWin ? 'agy.exe' : 'agy';
+    // Prefer Antigravity IDE's auto-updated managed binary first
+    candidates.push(path.join(home, '.gemini', 'bin', binName));
+    // Platform-specific common install locations
+    if (isWin) {
+        const localAppData = process.env.LOCALAPPDATA || path.join(home, 'AppData', 'Local');
+        candidates.push(path.join(localAppData, 'agy', 'bin', binName));
+        candidates.push(path.join(localAppData, 'Programs', 'agy', binName));
+    }
+    else {
+        candidates.push(path.join(home, '.local', 'bin', binName));
+        candidates.push('/usr/local/bin/agy');
+        candidates.push('/opt/homebrew/bin/agy');
+    }
+    // Fallback to PATH lookup
+    candidates.push(binName);
+    const seen = new Set();
+    const resolved = [];
+    for (const candidate of candidates) {
+        const key = isWin ? candidate.toLowerCase() : candidate;
+        if (seen.has(key))
+            continue;
+        if (candidate === binName || fs.existsSync(candidate)) {
+            seen.add(key);
+            resolved.push(candidate);
+        }
+    }
+    return resolved;
+}
+function normalizeAgyUsageResponse(raw) {
+    const groups = raw.command?.data?.groups;
+    if (Array.isArray(groups) && groups.length > 0) {
+        return {
+            response: {
+                description: raw.command?.data?.description,
+                groups: groups.map((g) => ({
+                    displayName: g.name ?? '',
+                    description: g.description ?? '',
+                    buckets: (g.buckets ?? []).map((b) => ({
+                        bucketId: b.id ?? '',
+                        displayName: b.name ?? '',
+                        description: b.description ?? '',
+                        window: b.window ?? '',
+                        remainingFraction: b.remaining_fraction ?? 0,
+                        resetTime: b.reset_time ?? ''
+                    }))
+                }))
+            }
+        };
+    }
+    // Fallback: parse tab-separated text response if structured command.data.groups is absent
+    if (typeof raw.response === 'string' && raw.response.trim().length > 0) {
+        const groupMap = new Map();
+        const lines = raw.response.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+        for (const line of lines) {
+            const parts = line.split('\t');
+            if (parts.length < 4)
+                continue;
+            const [groupName, bucketName, percentStr, resetTime] = parts;
+            const pct = parseFloat(percentStr.replace('%', ''));
+            if (isNaN(pct))
+                continue;
+            let group = groupMap.get(groupName);
+            if (!group) {
+                group = { displayName: groupName, description: '', buckets: [] };
+                groupMap.set(groupName, group);
+            }
+            const lowerBucket = bucketName.toLowerCase();
+            const window = lowerBucket.includes('weekly')
+                ? 'weekly'
+                : (lowerBucket.includes('five hour') || lowerBucket.includes('5-hour') || lowerBucket.includes('5h'))
+                    ? '5h'
+                    : '';
+            group.buckets.push({
+                bucketId: `${groupName.toLowerCase().replace(/\s+/g, '-')}-${window || 'other'}`,
+                displayName: bucketName,
+                description: '',
+                window,
+                remainingFraction: pct / 100,
+                resetTime
+            });
+        }
+        if (groupMap.size > 0) {
+            return { response: { groups: Array.from(groupMap.values()) } };
+        }
+    }
+    throw new Error('Unexpected response format from agy usage.');
+}
+function runAgyUsage(binaryPath) {
+    return new Promise((resolve, reject) => {
+        (0, child_process_1.execFile)(binaryPath, ['usage', '--json'], {
+            timeout: 20000,
+            maxBuffer: 2 * 1024 * 1024,
+            windowsHide: true
+        }, (err, stdout, stderr) => {
+            if (err) {
+                const detail = (stderr || err.message || '').trim();
+                reject(new Error(detail || `Failed to run ${binaryPath}`));
+                return;
+            }
+            const trimmed = stdout.trim();
+            if (!trimmed) {
+                reject(new Error(`Empty output from ${binaryPath} usage --json`));
+                return;
+            }
+            try {
+                // Handle case where CLI outputs log lines before/after the JSON payload
+                const jsonLine = trimmed.startsWith('{')
+                    ? trimmed
+                    : (trimmed.split(/\r?\n/).reverse().find(l => l.trim().startsWith('{')) ?? trimmed);
+                const parsed = JSON.parse(jsonLine);
+                if (parsed.status && parsed.status !== 'SUCCESS') {
+                    reject(new Error(`agy usage returned status ${parsed.status}`));
+                    return;
+                }
+                resolve(normalizeAgyUsageResponse(parsed));
+            }
+            catch (parseErr) {
+                reject(new Error(`Failed to parse agy usage JSON: ${parseErr}`));
+            }
+        });
+    });
+}
+async function fetchUserQuotaSummaryFromCli() {
+    const candidates = getCandidateAgyBinaries();
+    const ordered = [];
+    if (cachedAgyBinary) {
+        ordered.push(cachedAgyBinary);
+    }
+    for (const c of candidates) {
+        if (!ordered.includes(c)) {
+            ordered.push(c);
+        }
+    }
+    if (ordered.length === 0) {
+        throw new Error('Antigravity CLI (agy) not found.');
+    }
+    let lastError = null;
+    for (const binary of ordered) {
+        try {
+            const summary = await runAgyUsage(binary);
+            cachedAgyBinary = binary;
+            return summary;
+        }
+        catch (err) {
+            if (cachedAgyBinary === binary) {
+                cachedAgyBinary = null;
+            }
+            lastError = err instanceof Error ? err : new Error(String(err));
+        }
+    }
+    throw lastError ?? new Error('Failed to fetch quota from Antigravity CLI.');
+}
+// ─── Legacy Language Server Discovery (Fallback for older Antigravity IDE) ───
 let cachedLsInfo = null;
 /**
  * Resolves potential log directories across Windows, macOS, and Linux
@@ -19,16 +184,19 @@ function getCandidateLogDirs() {
     if (platform === 'win32') {
         const appData = process.env.APPDATA || path.join(home, 'AppData', 'Roaming');
         dirs.push(path.join(appData, 'Antigravity IDE', 'logs'));
+        dirs.push(path.join(appData, 'Antigravity', 'logs'));
         dirs.push(path.join(home, '.gemini', 'antigravity-ide', 'logs'));
     }
     else if (platform === 'darwin') {
         dirs.push(path.join(home, 'Library', 'Application Support', 'Antigravity IDE', 'logs'));
+        dirs.push(path.join(home, 'Library', 'Application Support', 'Antigravity', 'logs'));
         dirs.push(path.join(home, '.gemini', 'antigravity-ide', 'logs'));
     }
     else {
         // Linux and other Unix-like systems
         const configDir = process.env.XDG_CONFIG_HOME || path.join(home, '.config');
         dirs.push(path.join(configDir, 'Antigravity IDE', 'logs'));
+        dirs.push(path.join(configDir, 'Antigravity', 'logs'));
         dirs.push(path.join(home, '.gemini', 'antigravity-ide', 'logs'));
     }
     return dirs.filter(d => fs.existsSync(d));
@@ -105,9 +273,9 @@ function findLanguageServerInfo() {
     return null;
 }
 /**
- * Fetches the user quota summary from Antigravity Language Server via Connect RPC
+ * Legacy fallback: fetches the user quota summary from Antigravity Language Server via Connect RPC
  */
-async function fetchUserQuotaSummary(forceRefresh = false) {
+async function fetchUserQuotaSummaryFromLegacyLS(forceRefresh = false) {
     if (!cachedLsInfo) {
         cachedLsInfo = findLanguageServerInfo();
     }
@@ -161,6 +329,23 @@ async function fetchUserQuotaSummary(forceRefresh = false) {
         req.end();
     });
 }
+/**
+ * Fetches the user quota summary using the Antigravity CLI (`agy usage --json`),
+ * falling back to the legacy local Language Server RPC if needed.
+ */
+async function fetchUserQuotaSummary(forceRefresh = false) {
+    try {
+        return await fetchUserQuotaSummaryFromCli();
+    }
+    catch (cliErr) {
+        try {
+            return await fetchUserQuotaSummaryFromLegacyLS(forceRefresh);
+        }
+        catch {
+            throw cliErr;
+        }
+    }
+}
 // ─── Data Extraction Helpers ──────────────────────────────────────────────────
 function parseModelBucket(group) {
     if (!group.buckets || group.buckets.length === 0) {
@@ -199,15 +384,26 @@ function parseQuotaSummary(data) {
     return { gemini, claude };
 }
 /**
+ * Returns true when an ISO timestamp represents an active reset window
+ * (filters out empty strings, invalid dates, and Unix epoch placeholders like 1970-01-01T00:00:00Z).
+ */
+function isValidResetTime(isoDateStr) {
+    if (!isoDateStr) {
+        return false;
+    }
+    const target = new Date(isoDateStr).getTime();
+    return !isNaN(target) && target > 86400000;
+}
+/**
  * Converts a target ISO timestamp into a human-readable countdown string (e.g. "3d 8h", "4h 18m", "31m")
  */
 function formatTimeRemaining(isoDateStr) {
-    if (!isoDateStr) {
+    if (!isValidResetTime(isoDateStr)) {
         return '--';
     }
     const target = new Date(isoDateStr).getTime();
     const diff = target - Date.now();
-    if (isNaN(target) || diff <= 0) {
+    if (diff <= 0) {
         return '0m';
     }
     const totalMinutes = Math.floor(diff / (60 * 1000));
@@ -226,8 +422,8 @@ function formatTimeRemaining(isoDateStr) {
  * Formats a local time string for reset timestamps
  */
 function formatLocalResetDate(isoDateStr) {
-    if (!isoDateStr)
-        return 'Unknown';
+    if (!isValidResetTime(isoDateStr))
+        return 'Not started';
     try {
         const d = new Date(isoDateStr);
         return d.toLocaleString(undefined, {
@@ -263,6 +459,10 @@ class QuotooExtension {
             if (e.affectsConfiguration('quoto.refreshIntervalSeconds')) {
                 this.restartFetchTimer();
             }
+            if (e.affectsConfiguration('quoto.agyPath')) {
+                cachedAgyBinary = null;
+                this.refresh(true, false);
+            }
         }));
         // Initial load
         this.updateStatusConnecting();
@@ -274,7 +474,7 @@ class QuotooExtension {
     }
     updateStatusConnecting() {
         this.statusBarItem.text = '$(sync~spin) Quotoo: Connecting...';
-        this.statusBarItem.tooltip = 'Connecting to Antigravity Language Server to fetch quota...';
+        this.statusBarItem.tooltip = 'Connecting to Antigravity to fetch quota...';
     }
     async refresh(forceServerRefresh = false, userInitiated = false) {
         if (this.isFetching)
@@ -316,11 +516,15 @@ class QuotooExtension {
         const { gemini, claude } = this.state;
         // Gemini weekly format
         const geminiText = gemini
-            ? `W Gemini: ${gemini.weeklyPercent}% 🕐 ${formatTimeRemaining(gemini.weeklyResetTime)}`
+            ? (isValidResetTime(gemini.weeklyResetTime)
+                ? `W Gemini: ${gemini.weeklyPercent}% 🕐 ${formatTimeRemaining(gemini.weeklyResetTime)}`
+                : `W Gemini: ${gemini.weeklyPercent}%`)
             : 'W Gemini: --';
         // Claude weekly format
         const claudeText = claude
-            ? `W Claude: ${claude.weeklyPercent}% 🕐 ${formatTimeRemaining(claude.weeklyResetTime)}`
+            ? (isValidResetTime(claude.weeklyResetTime)
+                ? `W Claude: ${claude.weeklyPercent}% 🕐 ${formatTimeRemaining(claude.weeklyResetTime)}`
+                : `W Claude: ${claude.weeklyPercent}%`)
             : 'W Claude: --';
         // Status bar compact display: "W Gemini: 69% 🕐 3d 8h | W Claude: 76% 🕐 5d 10h"
         this.statusBarItem.text = `${geminiText}  |  ${claudeText}`;
@@ -332,20 +536,34 @@ class QuotooExtension {
         if (gemini) {
             md.appendMarkdown('#### **Gemini Models**\n');
             md.appendMarkdown(`- **Weekly Limit Remaining:** **${gemini.weeklyPercent}%**\n`);
-            md.appendMarkdown(`  - *Refreshes in:* **${formatTimeRemaining(gemini.weeklyResetTime)}** (${formatLocalResetDate(gemini.weeklyResetTime)})\n`);
+            if (isValidResetTime(gemini.weeklyResetTime)) {
+                md.appendMarkdown(`  - *Refreshes in:* **${formatTimeRemaining(gemini.weeklyResetTime)}** (${formatLocalResetDate(gemini.weeklyResetTime)})\n`);
+            }
+            else {
+                md.appendMarkdown(`  - *Window:* Full (not started)\n`);
+            }
             if (gemini.fiveHourPercent !== undefined) {
                 md.appendMarkdown(`- **5-Hour Limit Remaining:** ${gemini.fiveHourPercent}%\n`);
-                md.appendMarkdown(`  - *Refreshes in:* ${formatTimeRemaining(gemini.fiveHourResetTime)}\n`);
+                if (isValidResetTime(gemini.fiveHourResetTime)) {
+                    md.appendMarkdown(`  - *Refreshes in:* ${formatTimeRemaining(gemini.fiveHourResetTime)}\n`);
+                }
             }
             md.appendMarkdown('\n');
         }
         if (claude) {
             md.appendMarkdown('#### **Claude & GPT Models**\n');
             md.appendMarkdown(`- **Weekly Limit Remaining:** **${claude.weeklyPercent}%**\n`);
-            md.appendMarkdown(`  - *Refreshes in:* **${formatTimeRemaining(claude.weeklyResetTime)}** (${formatLocalResetDate(claude.weeklyResetTime)})\n`);
+            if (isValidResetTime(claude.weeklyResetTime)) {
+                md.appendMarkdown(`  - *Refreshes in:* **${formatTimeRemaining(claude.weeklyResetTime)}** (${formatLocalResetDate(claude.weeklyResetTime)})\n`);
+            }
+            else {
+                md.appendMarkdown(`  - *Window:* Full (not started)\n`);
+            }
             if (claude.fiveHourPercent !== undefined) {
                 md.appendMarkdown(`- **5-Hour Limit Remaining:** ${claude.fiveHourPercent}%\n`);
-                md.appendMarkdown(`  - *Refreshes in:* ${formatTimeRemaining(claude.fiveHourResetTime)}\n`);
+                if (isValidResetTime(claude.fiveHourResetTime)) {
+                    md.appendMarkdown(`  - *Refreshes in:* ${formatTimeRemaining(claude.fiveHourResetTime)}\n`);
+                }
             }
             md.appendMarkdown('\n');
         }
@@ -356,7 +574,7 @@ class QuotooExtension {
     }
     showDetailsModal() {
         if (!this.state) {
-            vscode.window.showInformationMessage('No quota data available yet. Please wait for connection.');
+            this.refresh(true, true);
             return;
         }
         const { gemini, claude } = this.state;
@@ -364,18 +582,26 @@ class QuotooExtension {
         if (gemini) {
             items.push({
                 label: `Gemini Models: ${gemini.weeklyPercent}% Weekly Remaining`,
-                description: `Refreshes in ${formatTimeRemaining(gemini.weeklyResetTime)}`,
+                description: isValidResetTime(gemini.weeklyResetTime)
+                    ? `Refreshes in ${formatTimeRemaining(gemini.weeklyResetTime)}`
+                    : 'Full (window not started)',
                 detail: gemini.fiveHourPercent !== undefined
-                    ? `5-Hour Limit: ${gemini.fiveHourPercent}% remaining (refresh in ${formatTimeRemaining(gemini.fiveHourResetTime)})`
+                    ? (isValidResetTime(gemini.fiveHourResetTime)
+                        ? `5-Hour Limit: ${gemini.fiveHourPercent}% remaining (refresh in ${formatTimeRemaining(gemini.fiveHourResetTime)})`
+                        : `5-Hour Limit: ${gemini.fiveHourPercent}% remaining`)
                     : undefined
             });
         }
         if (claude) {
             items.push({
                 label: `Claude/GPT Models: ${claude.weeklyPercent}% Weekly Remaining`,
-                description: `Refreshes in ${formatTimeRemaining(claude.weeklyResetTime)}`,
+                description: isValidResetTime(claude.weeklyResetTime)
+                    ? `Refreshes in ${formatTimeRemaining(claude.weeklyResetTime)}`
+                    : 'Full (window not started)',
                 detail: claude.fiveHourPercent !== undefined
-                    ? `5-Hour Limit: ${claude.fiveHourPercent}% remaining (refresh in ${formatTimeRemaining(claude.fiveHourResetTime)})`
+                    ? (isValidResetTime(claude.fiveHourResetTime)
+                        ? `5-Hour Limit: ${claude.fiveHourPercent}% remaining (refresh in ${formatTimeRemaining(claude.fiveHourResetTime)})`
+                        : `5-Hour Limit: ${claude.fiveHourPercent}% remaining`)
                     : undefined
             });
         }
